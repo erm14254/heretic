@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import os
 from enum import Enum
 from typing import Any, Dict, Literal
 
@@ -278,6 +279,15 @@ class ARASearchSpace(BaseModel):
 # attention ("attn.out_proj"), which are kept apart so each gets its own
 # abliteration parameters and can be targeted on its own.
 ABLITERABLE_COMPONENTS = ("attn.o_proj", "attn.out_proj", "mlp.down_proj")
+
+
+def _config_path() -> str:
+    path = os.environ.get("HERETIC_CONFIG_FILE", "config.toml")
+
+    if "HERETIC_CONFIG_FILE" in os.environ and not os.path.isfile(path):
+        raise SystemExit(f"heretic: configuration file {path} does not exist")
+
+    return path
 
 
 class Settings(BaseSettings):
@@ -978,7 +988,7 @@ class Settings(BaseSettings):
             EnvSettingsSource(settings_cls, env_prefix="HERETIC_"),
             dotenv_settings,
             file_secret_settings,
-            TomlConfigSettingsSource(settings_cls, toml_file="config.toml"),
+            TomlConfigSettingsSource(settings_cls, toml_file=_config_path()),
         )
 
     @classmethod

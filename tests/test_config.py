@@ -294,5 +294,61 @@ class ChainOfThoughtBlocksTests(unittest.TestCase):
         self.assertEqual(settings.chain_of_thought_blocks, [("<a>", "</a>")])
 
 
+class ConfigFileSelectionTests(unittest.TestCase):
+    """Port of p-e-w #557's tests."""
+
+    def settings(
+        self, config_files: dict[str, str], heretic_config: str | None = None
+    ) -> Settings:
+        with tempfile.TemporaryDirectory() as directory:
+            for name, content in config_files.items():
+                Path(directory, name).write_text(content)
+
+            environment = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("HERETIC_")
+            }
+            if heretic_config is not None:
+                environment["HERETIC_CONFIG_FILE"] = heretic_config
+
+            previous_directory = os.getcwd()
+            os.chdir(directory)
+            try:
+                with (
+                    patch.dict(os.environ, environment, clear=True),
+                    patch("sys.argv", ["heretic"]),
+                ):
+                    return Settings(model="dummy")
+            finally:
+                os.chdir(previous_directory)
+
+    def test_environment_variable_selects_file(self) -> None:
+        settings = self.settings({"custom.toml": "n_trials = 42\n"}, "custom.toml")
+
+        self.assertEqual(settings.n_trials, 42)
+        # The variable selects the file; it must not become a setting itself.
+        self.assertNotIn("config_file", settings.model_dump())
+
+    def test_default_config_toml_still_loaded(self) -> None:
+        settings = self.settings({"config.toml": "n_trials = 42\n"})
+
+        self.assertEqual(settings.n_trials, 42)
+
+    def test_missing_default_config_file_is_silent(self) -> None:
+        settings = self.settings({})
+
+        self.assertEqual(settings.n_trials, Settings.model_fields["n_trials"].default)
+
+    def test_missing_configured_file_aborts(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "does not exist"):
+            self.settings({}, "missing.toml")
+
+    def test_configured_default_file_missing_aborts(self) -> None:
+        # Unlike a missing implicit default, this counts as a configuration error.
+        with self.assertRaisesRegex(SystemExit, "does not exist"):
+            self.settings({}, "config.toml")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -252,6 +252,9 @@ class Exl3Model:
         )
 
         model_path = str(Path(settings.model).expanduser())
+        # Remembered so reset_model() can tell when settings.model was swapped
+        # (the --evaluate-model path) and the weights must be reloaded.
+        self._loaded_model_path = model_path
         self.config = self._exl_api["Config"].from_directory(model_path)
         self.model = self._exl_api["Model"].from_config(self.config)
 
@@ -601,8 +604,16 @@ class Exl3Model:
             dtype=torch.float16,
             device=device,
         )
+        # A Linear with trim_padded_out (exllamav3 sets it on q/k/v) cuts its
+        # output back to the unpadded width before the LoRA delta is added,
+        # so B must be that narrow too or the addition fails on shape.
         b = torch.zeros(
-            (rank, module.out_features),
+            (
+                rank,
+                module.out_features_unpadded
+                if getattr(module, "trim_padded_out", False)
+                else module.out_features,
+            ),
             dtype=torch.float16,
             device=device,
         )
@@ -903,12 +914,34 @@ class Exl3Model:
         """Zero all LoRA contributions. The current model stays loaded; no
         weight reload is necessary because abliteration happens entirely
         through the additive LoRA path.
+
+        If ``settings.model`` no longer names the loaded directory (the
+        ``--evaluate-model`` path in ``main.py`` swaps it after the baselines
+        are computed), the current weights are unloaded and the new model is
+        loaded in their place, mirroring the HF backend's slow path.
         """
+        new_path = str(Path(self.settings.model).expanduser())
+        if new_path != getattr(self, "_loaded_model_path", new_path):
+            self._reload_model()
+            return
+
         for per_layer in self._layer_modules:
             for modules in per_layer.values():
                 for module in modules:
                     module.lora_a_tensors[self._lora_key].zero_()
                     module.lora_b_tensors[self._lora_key].zero_()
+
+    def _reload_model(self) -> None:
+        """Unload the current weights and load ``settings.model`` from scratch."""
+        self._generator = None
+        model = getattr(self, "model", None)
+        if model is not None and hasattr(model, "unload"):
+            model.unload()
+        self.model = cast(Any, None)
+        self.cache = cast(Any, None)
+        self._layer_modules = []
+        empty_cache()
+        self.__init__(self.settings, inspect_only=self._inspect_only)
 
     # ------------------------------------------------------------------
     # ARA: module I/O capture + ARA LoRA optimisation
@@ -1384,6 +1417,36 @@ class Exl3Model:
             )
         return self._generator
 
+    def _stop_token_ids(self) -> list[int]:
+        """Every end-of-sequence token id the model may emit.
+
+        exllamav3's convenience generator installs *no* stop tokens unless
+        ``stop_conditions`` is given, so without this a chat model keeps
+        generating past its turn terminator until ``max_new_tokens``. The
+        exllamav3 config carries ``eos_token_id_list`` (config.json plus
+        generation_config.json, merged by its Tokenizer); the HF tokenizer's
+        EOS is added for good measure.
+        """
+        ids: list[int] = []
+        config = getattr(self, "config", None)
+        for candidate in (
+            getattr(config, "eos_token_id_list", None),
+            getattr(config, "eos_token_id", None),
+        ):
+            if candidate is None:
+                continue
+            for token_id in candidate if isinstance(candidate, list) else [candidate]:
+                if isinstance(token_id, int) and token_id not in ids:
+                    ids.append(token_id)
+        tokenizer = getattr(self, "tokenizer", None)
+        hf_eos = None
+        if tokenizer is not None:
+            with suppress(Exception):
+                hf_eos = tokenizer.eos_token_id
+        if isinstance(hf_eos, int) and hf_eos not in ids:
+            ids.append(hf_eos)
+        return ids
+
     def _greedy_sampler(self) -> Any:
         """Return a GreedySampler instance. Mirrors HF's do_sample=False
         on the HF backend: pure argmax, no RNG involvement, so repeated
@@ -1452,6 +1515,7 @@ class Exl3Model:
             completion_only=True,
             add_bos=True,
             sampler=self._greedy_sampler(),
+            stop_conditions=self._stop_token_ids(),
             seed=0,
         )
         if isinstance(completions, str):
@@ -1504,6 +1568,7 @@ class Exl3Model:
             completion_only=True,
             add_bos=True,
             sampler=self._greedy_sampler(),
+            stop_conditions=self._stop_token_ids(),
             seed=0,
         )
         if isinstance(completion, list):

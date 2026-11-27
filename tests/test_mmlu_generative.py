@@ -4,6 +4,7 @@
 import unittest
 from types import SimpleNamespace
 
+import torch
 from isolated_settings import IsolatedSettings
 
 from heretic.scorers.mmlu_generative import (
@@ -14,6 +15,7 @@ from heretic.scorers.mmlu_generative import (
     format_question,
     parse_answer,
 )
+from heretic.utils import Prompt
 
 
 class ParseAnswerTests(unittest.TestCase):
@@ -110,6 +112,43 @@ class ScoringTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             Settings(batch_size=0)
+
+
+class ResponsePrefixTests(unittest.TestCase):
+    def generate_kwargs(self, settings: Settings) -> list[dict]:
+        scorer = MMLUGenerative(
+            heretic_settings=IsolatedSettings(model="tiny", batch_size=2),
+            settings=settings,
+        )
+        calls: list[dict] = []
+
+        class FakeModel:
+            tokenizer = SimpleNamespace(
+                batch_decode=lambda ids, skip_special_tokens: ["A"] * len(ids)
+            )
+
+            def generate(self, batch, **kwargs):
+                calls.append(kwargs)
+                ids = torch.zeros((len(batch), 3), dtype=torch.long)
+                return {"input_ids": ids[:, :2]}, ids
+
+        prompts = [Prompt(system="s", user=f"q{i}") for i in range(3)]
+        scorer.generate_answers(FakeModel(), prompts)
+        return calls
+
+    def test_global_prefix_is_used_when_unset(self) -> None:
+        calls = self.generate_kwargs(Settings())
+
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all("response_prefix" not in call for call in calls))
+
+    def test_own_prefix_is_passed_to_every_generation(self) -> None:
+        calls = self.generate_kwargs(Settings(response_prefix="\n</think>\n\n"))
+
+        self.assertEqual(
+            [call["response_prefix"] for call in calls], ["\n</think>\n\n"] * 2
+        )
+        self.assertTrue(all(call["max_new_tokens"] == 16 for call in calls))
 
 
 if __name__ == "__main__":

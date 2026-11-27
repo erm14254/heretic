@@ -1539,7 +1539,9 @@ class Exl3Model:
                 )
         return self._sampler_cached
 
-    def _render_chat_prompts(self, prompts: list[Prompt]) -> list[str]:
+    def _render_chat_prompts(
+        self, prompts: list[Prompt], response_prefix: str | None = None
+    ) -> list[str]:
         chats = [
             fold_system_role(
                 [
@@ -1560,8 +1562,10 @@ class Exl3Model:
                 strftime_now=strftime_fixed_date,
             ),
         )
-        if self.settings.response_prefix:
-            chat_prompts = [p + self.settings.response_prefix for p in chat_prompts]
+        if response_prefix is None:
+            response_prefix = self.settings.response_prefix
+        if response_prefix:
+            chat_prompts = [p + response_prefix for p in chat_prompts]
         return chat_prompts
 
     def generate(self, prompts: list[Prompt], **kwargs: Any) -> tuple[Any, Any]:
@@ -1570,9 +1574,13 @@ class Exl3Model:
         inputs is a dict with input_ids. main.py only reads
         ``inputs["input_ids"].shape[1]`` to slice off the prompt; we mimic
         that by returning the input ids and the concatenated full ids.
+        ``response_prefix`` overrides settings.response_prefix for this call,
+        as in the HF backend.
         """
         max_new_tokens = int(kwargs.get("max_new_tokens", self.settings.max_response_length))
-        chat_prompts = self._render_chat_prompts(prompts)
+        chat_prompts = self._render_chat_prompts(
+            prompts, response_prefix=kwargs.get("response_prefix")
+        )
         generator = self._ensure_generator()
 
         # Generator.generate(list[str], ...) -> list[str] (completions only,

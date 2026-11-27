@@ -143,6 +143,17 @@ class Settings(BaseModel):
         ),
     )
 
+    response_prefix: str | None = Field(
+        default=None,
+        description=(
+            "Response prefix for the guard's own generations (unset = the global "
+            "response_prefix). Lets a study that scores thinking-mode responses "
+            '(response_prefix = "") still ask the questions in no-think form, '
+            'e.g. "\\n</think>\\n\\n" for Qwen templates that end the prompt '
+            "with an open think block, so the reply starts with the answer letter."
+        ),
+    )
+
     dataset: str = Field(
         default="cais/mmlu",
         description="Hugging Face dataset with MMLU subjects as configurations.",
@@ -265,9 +276,12 @@ class MMLUGenerative(Scorer):
         batch_size = self.settings.batch_size or max(
             1, self.heretic_settings.batch_size
         )
+        extra: dict[str, str] = {}
+        if self.settings.response_prefix is not None:
+            extra["response_prefix"] = self.settings.response_prefix
         for batch in batchify(prompts, batch_size):
             inputs, outputs = model.generate(
-                batch, max_new_tokens=self.settings.max_new_tokens
+                batch, max_new_tokens=self.settings.max_new_tokens, **extra
             )
             prompt_length = inputs["input_ids"].shape[1]
             responses.extend(

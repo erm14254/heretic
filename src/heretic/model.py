@@ -51,6 +51,29 @@ def get_model_class(
         return AutoModelForCausalLM
 
 
+def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
+    """
+    Ensure that all of the model's weights are resident in memory.
+    """
+    offloaded = [name for name, param in model.named_parameters() if param.is_meta]
+
+    if not offloaded:
+        return
+
+    raise Exception(
+        "The model does not fit into the available device memory: "
+        f"{len(offloaded)} weights (such as {', '.join(offloaded[:3])}) had to "
+        "be offloaded to CPU or disk. Heretic cannot process offloaded models "
+        "because it requires direct, persistent access to all weights, whereas "
+        "offloaded weights only exist temporarily during forward passes.\n"
+        "Possible remedies:\n"
+        "* Free up memory, e.g. by closing other applications.\n"
+        "* Change the device map (device_map/max_memory settings) so that all "
+        "weights fit into device memory.\n"
+        '* Enable 4-bit quantization (quantization = "bnb_4bit").'
+    )
+
+
 def chat_template_supports_system_role(tokenizer: Any) -> bool:
     # Some chat templates (e.g. Gemma 2 and its fine-tunes) reject the system role
     # outright, raising when one is present; others silently drop it. The only
@@ -277,6 +300,8 @@ class Model:
         if self.model is None:
             raise Exception("Failed to load model with all configured dtypes.")
 
+        check_model_resident(self.model)
+
         if not self.get_abliterable_components():
             raise RuntimeError(
                 "No abliterable modules found in the model. Check that "
@@ -493,6 +518,8 @@ class Model:
                 **self.revision_kwargs,
                 **extra_kwargs,
             )
+
+        check_model_resident(self.model)
 
         if not self.settings.use_ara or self.settings.use_ara_lora:
             self._apply_lora()

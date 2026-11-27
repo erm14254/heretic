@@ -1041,11 +1041,18 @@ class Model:
                         )
                     )
 
+        capture_steps = max(1, self.settings.ara_capture_tokens)
+
         try:
             inputs, outputs = self.generate(
                 prompts,
                 response_prefix=self._capture_prefix(),
-                max_new_tokens=max(1, self.settings.ara_capture_tokens),
+                max_new_tokens=capture_steps,
+                # A single prefill pass needs no KV cache, so skip building it.
+                # When capturing along generated tokens, the cache is what keeps
+                # each decoding pass to one new position; without it every step
+                # would recompute the whole sequence.
+                use_cache=capture_steps > 1,
             )
         finally:
             for hook_handle in hook_handles:

@@ -67,19 +67,26 @@ class FakeInputs:
         self.input_ids = input_ids
 
 
-def install_fake_generate(model: Model, generated: torch.Tensor) -> list[str | None]:
+def install_fake_generate(
+    model: Model,
+    generated: torch.Tensor,
+    cache_flags: list[bool] | None = None,
+) -> list[str | None]:
     """
     Replace generate() with a stand-in that runs the tiny model once per
     generated token (a prefill pass, then one decode pass per further token),
     so the capture hooks fire exactly as they would during real generation.
     `generated` holds the token ids the fake run "produces". The response
-    prefix each call receives is recorded in the returned list.
+    prefix each call receives is recorded in the returned list, and the
+    use_cache flag in `cache_flags` when given.
     """
     prompt_ids = torch.randint(0, EOS_TOKEN_ID, (generated.shape[0], 4))
     received: list[str | None] = []
 
-    def fake_generate(prompts, response_prefix=None, max_new_tokens=1):
+    def fake_generate(prompts, response_prefix=None, max_new_tokens=1, use_cache=True):
         received.append(response_prefix)
+        if cache_flags is not None:
+            cache_flags.append(use_cache)
         steps = min(max_new_tokens, generated.shape[1])
         with torch.no_grad():
             out = model.model(input_ids=prompt_ids, use_cache=True)
@@ -183,6 +190,28 @@ class ModuleIOCaptureTests(unittest.TestCase):
         # 3 prompts x 4 positions (prompt end + 3 generated tokens).
         self.assertEqual(captured_input.shape, (12, 16))
         self.assertEqual(captured_output.shape, (12, 16))
+
+    def test_single_position_capture_skips_the_kv_cache(self) -> None:
+        model = make_model(["attn.o_proj"])
+        cache_flags: list[bool] = []
+        install_fake_generate(
+            model, torch.randint(0, EOS_TOKEN_ID, (3, 1)), cache_flags
+        )
+
+        model.get_module_io([])
+
+        self.assertEqual(cache_flags, [False])
+
+    def test_capture_along_tokens_keeps_the_kv_cache(self) -> None:
+        model = make_model(["attn.o_proj"], ara_capture_tokens=4)
+        cache_flags: list[bool] = []
+        install_fake_generate(
+            model, torch.randint(0, EOS_TOKEN_ID, (3, 4)), cache_flags
+        )
+
+        model.get_module_io([])
+
+        self.assertEqual(cache_flags, [True])
 
     def test_capture_drops_positions_after_end_of_sequence(self) -> None:
         model = make_model(["attn.o_proj"], ara_capture_tokens=4)

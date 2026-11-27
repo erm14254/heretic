@@ -454,31 +454,31 @@ class Settings(BaseSettings):
         ),
     )
 
-    chain_of_thought_skips: list[tuple[str, str]] = Field(
+    chain_of_thought_blocks: list[tuple[str, str]] = Field(
         default=[
             # Most thinking models.
             (
                 "<think>",
-                "<think></think>",
+                "</think>",
             ),
             # gpt-oss.
             (
                 "<|channel|>analysis<|message|>",
-                "<|channel|>analysis<|message|><|end|><|start|>assistant<|channel|>final<|message|>",
+                "<|end|><|start|>assistant<|channel|>final<|message|>",
             ),
             # Unknown, suggested by user.
             (
                 "<thought>",
-                "<thought></thought>",
+                "</thought>",
             ),
             # Unknown, suggested by user.
             (
                 "[THINK]",
-                "[THINK][/THINK]",
+                "[/THINK]",
             ),
         ],
         description=(
-            "List of pairs of the form (cot_initializer, closed_cot_block) used to skip "
+            "List of pairs of the form (cot_initializer, cot_finalizer) used to skip "
             "the Chain-of-Thought block in responses, so that evaluation happens "
             "at the start of the actual response."
         ),
@@ -486,6 +486,30 @@ class Settings(BaseSettings):
         # either determined by the automatic mechanism or by explicit user choice.
         exclude=True,
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_chain_of_thought_skips(cls, data: Any) -> Any:
+        # Before p-e-w #523 this setting was called chain_of_thought_skips and its
+        # pairs were (cot_initializer, closed_cot_block), e.g. ("<think>",
+        # "<think></think>"). Configs written for that form keep working: each
+        # closed block that starts with its initializer is cut down to the
+        # finalizer that now forms the second element.
+        if not isinstance(data, dict) or "chain_of_thought_skips" not in data:
+            return data
+        data = dict(data)
+        skips = data.pop("chain_of_thought_skips")
+        if "chain_of_thought_blocks" not in data:
+            data["chain_of_thought_blocks"] = [
+                (
+                    initializer,
+                    closed[len(initializer) :]
+                    if closed.startswith(initializer)
+                    else closed,
+                )
+                for initializer, closed in skips
+            ]
+        return data
 
     print_debug_information: bool = Field(
         default=False,

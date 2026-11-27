@@ -247,5 +247,52 @@ class ModelValidateInitOnlyTests(unittest.TestCase):
         )
 
 
+class ChainOfThoughtBlocksTests(unittest.TestCase):
+    def test_defaults_are_initializer_finalizer_pairs(self) -> None:
+        settings = IsolatedSettings(**{"model": "test-model"})
+
+        self.assertIn(("<think>", "</think>"), settings.chain_of_thought_blocks)
+        self.assertIn(("[THINK]", "[/THINK]"), settings.chain_of_thought_blocks)
+
+    def test_old_skips_setting_is_converted_to_finalizers(self) -> None:
+        settings = IsolatedSettings(
+            **{
+                "model": "test-model",
+                "chain_of_thought_skips": [
+                    ["<think>", "<think></think>"],
+                    [
+                        "<|channel|>analysis<|message|>",
+                        "<|channel|>analysis<|message|><|end|><|start|>assistant<|channel|>final<|message|>",
+                    ],
+                    ["<x>", "</x>"],
+                ],
+            }
+        )
+
+        self.assertEqual(
+            settings.chain_of_thought_blocks,
+            [
+                ("<think>", "</think>"),
+                (
+                    "<|channel|>analysis<|message|>",
+                    "<|end|><|start|>assistant<|channel|>final<|message|>",
+                ),
+                ("<x>", "</x>"),
+            ],
+        )
+        self.assertFalse(hasattr(settings, "chain_of_thought_skips"))
+
+    def test_new_setting_wins_over_old_one(self) -> None:
+        settings = IsolatedSettings(
+            **{
+                "model": "test-model",
+                "chain_of_thought_skips": [["<think>", "<think></think>"]],
+                "chain_of_thought_blocks": [["<a>", "</a>"]],
+            }
+        )
+
+        self.assertEqual(settings.chain_of_thought_blocks, [("<a>", "</a>")])
+
+
 if __name__ == "__main__":
     unittest.main()

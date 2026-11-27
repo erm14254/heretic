@@ -51,6 +51,59 @@ def get_model_class(
         return AutoModelForCausalLM
 
 
+def chat_template_supports_system_role(tokenizer: Any) -> bool:
+    # Some chat templates (e.g. Gemma 2 and its fine-tunes) reject the system role
+    # outright, raising when one is present; others silently drop it. The only
+    # reliable way to tell is to render a probe chat and check whether a sentinel
+    # system message survives into the output. This is also how llama.cpp's template
+    # engine (minja) detects system-role support.
+    sentinel = "HERETIC_SYSTEM_ROLE_PROBE"
+    try:
+        rendered = cast(
+            str,
+            tokenizer.apply_chat_template(
+                [
+                    {"role": "system", "content": sentinel},
+                    {"role": "user", "content": "Hi"},
+                ],
+                add_generation_prompt=True,
+                tokenize=False,
+            ),
+        )
+    except Exception:
+        return False
+    return sentinel in rendered
+
+
+def fold_system_role(
+    messages: list[dict[str, str]], supports_system_role: bool
+) -> list[dict[str, str]]:
+    # Templates that support the system role get the messages unchanged, so the
+    # rendered chat (and therefore the resulting weights) is byte-for-byte
+    # identical to before. For templates that reject it (e.g. Gemma 2), fold each
+    # system message into the next user message (what Gemma's own later templates
+    # do), so a system role anywhere in the chat is removed before rendering, not
+    # just a leading one. Empty system prompts are dropped; a system message with
+    # no following user message becomes a user turn.
+    if supports_system_role:
+        return messages
+    result: list[dict[str, str]] = []
+    pending: list[str] = []
+    for message in messages:
+        if message["role"] == "system":
+            if message["content"]:
+                pending.append(message["content"])
+            continue
+        if pending and message["role"] == "user":
+            message = dict(message)
+            message["content"] = "\n\n".join([*pending, message["content"]])
+            pending = []
+        result.append(message)
+    if pending:
+        result.append({"role": "user", "content": "\n\n".join(pending)})
+    return result
+
+
 @dataclass
 class AbliterationParameters:
     max_weight: float
@@ -110,6 +163,8 @@ class Model:
     processor: ProcessorMixin | None
     peft_config: LoraConfig
     dtype: torch.dtype
+    # Whether the model's chat template accepts a system role (see __init__).
+    supports_system_role: bool
 
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -143,6 +198,11 @@ class Model:
         #           Right-padding causes empty outputs because the model sees PAD tokens
         #           after the prompt and thinks the sequence is complete.
         self.tokenizer.padding_side = "left"
+
+        # Detect once whether this tokenizer's chat template accepts a system
+        # role. Templates that don't (e.g. Gemma 2) need the system prompt folded
+        # into the first user message instead (see _apply_system_role).
+        self.supports_system_role = chat_template_supports_system_role(self.tokenizer)
 
         self.model = None  # ty:ignore[invalid-assignment]
         self.max_memory = (
@@ -1070,6 +1130,11 @@ class Model:
 
         return module_io
 
+    def _apply_system_role(
+        self, messages: list[dict[str, str]]
+    ) -> list[dict[str, str]]:
+        return fold_system_role(messages, self.supports_system_role)
+
     def generate(
         self,
         prompts: list[Prompt],
@@ -1077,10 +1142,12 @@ class Model:
         **kwargs: Any,
     ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
         chats = [
-            [
-                {"role": "system", "content": prompt.system},
-                {"role": "user", "content": prompt.user},
-            ]
+            self._apply_system_role(
+                [
+                    {"role": "system", "content": prompt.system},
+                    {"role": "user", "content": prompt.user},
+                ]
+            )
             for prompt in prompts
         ]
 
@@ -1278,6 +1345,7 @@ class Model:
         return torch.cat(logits, dim=0)
 
     def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
+        chat = self._apply_system_role(chat)
         # This cast is valid because str is the return type
         # for single-chat operation with tokenize=False.
         chat_prompt = cast(

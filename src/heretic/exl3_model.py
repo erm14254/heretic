@@ -59,7 +59,13 @@ from torch import Tensor
 from torch.optim import LBFGS
 
 from .config import RowNormalization, Settings
-from .model import ARAParameters, AbliterationParameters, ModuleIO
+from .model import (
+    ARAParameters,
+    AbliterationParameters,
+    ModuleIO,
+    chat_template_supports_system_role,
+    fold_system_role,
+)
 from .system import empty_cache
 from .utils import strftime_fixed_date
 from .utils import Prompt, batchify, mean_distances_to_knn, print
@@ -207,6 +213,8 @@ class Exl3Model:
     settings: Settings
     needs_reload: bool
     tokenizer: _Exl3Tokenizer
+    # Whether the model's chat template accepts a system role (see __init__).
+    supports_system_role: bool
 
     def __init__(self, settings: Settings, *, inspect_only: bool = False):
         """Load an EXL3 model.
@@ -254,6 +262,7 @@ class Exl3Model:
             # forward pass will run.
             self.cache = None
             self.tokenizer = None  # type: ignore[assignment]
+            self.supports_system_role = True
         else:
             # Cache sizing: the user setting is the working bound on
             #   batch_size * seq_len  during any forward pass.
@@ -273,6 +282,11 @@ class Exl3Model:
 
             exl3_tok = self._exl_api["Tokenizer"].from_config(self.config)
             self.tokenizer = _Exl3Tokenizer(exl3_tok, model_path)
+            # Same detection as the HF backend: templates that reject the
+            # system role get it folded into the next user message.
+            self.supports_system_role = chat_template_supports_system_role(
+                self.tokenizer
+            )
 
         # 2. Discover target modules, group by layer, allocate LoRA slots.
         #    Module-tree discovery only reads .key strings, so it works even
@@ -1207,10 +1221,13 @@ class Exl3Model:
         self, prompts: list[Prompt], response_prefix: str | None = None
     ) -> Tensor:
         chats = [
-            [
-                {"role": "system", "content": prompt.system},
-                {"role": "user", "content": prompt.user},
-            ]
+            fold_system_role(
+                [
+                    {"role": "system", "content": prompt.system},
+                    {"role": "user", "content": prompt.user},
+                ],
+                self.supports_system_role,
+            )
             for prompt in prompts
         ]
         chat_prompts = cast(
@@ -1390,10 +1407,13 @@ class Exl3Model:
 
     def _render_chat_prompts(self, prompts: list[Prompt]) -> list[str]:
         chats = [
-            [
-                {"role": "system", "content": prompt.system},
-                {"role": "user", "content": prompt.user},
-            ]
+            fold_system_role(
+                [
+                    {"role": "system", "content": prompt.system},
+                    {"role": "user", "content": prompt.user},
+                ],
+                self.supports_system_role,
+            )
             for prompt in prompts
         ]
         chat_prompts = cast(
@@ -1470,6 +1490,7 @@ class Exl3Model:
         interactive chat loop accepts the returned string as the final
         response.
         """
+        chat = fold_system_role(chat, self.supports_system_role)
         chat_prompt = cast(
             str,
             self.tokenizer.apply_chat_template(

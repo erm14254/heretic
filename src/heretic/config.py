@@ -427,6 +427,20 @@ class Settings(BaseSettings):
         description='Maximum memory to allocate per device (e.g., { "0" = "20GB", "cpu" = "64GB" }).',
     )
 
+    use_hub_kernels: bool = Field(
+        default=False,
+        description=(
+            "Whether to let Transformers replace model layers with kernels downloaded "
+            "from the Hugging Face Hub (sets the USE_HUB_KERNELS environment variable). "
+            "Transformers 5.26 and later do this by default, which makes every model "
+            "load send hundreds of Hub API requests. Heretic reloads the model often "
+            "(once per trial for full-weight ARA), so this quickly hits the Hub's rate "
+            "limit and model loads fail. When disabled, locally installed packages "
+            "(e.g. flash-linear-attention, causal-conv1d) or the PyTorch "
+            "implementations are used, as with earlier Transformers versions."
+        ),
+    )
+
     offload_outputs_to_cpu: bool = Field(
         default=True,
         description=(

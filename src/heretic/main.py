@@ -441,6 +441,12 @@ def run():
             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
             storage = JournalStorage(backend)
 
+    # Transformers reads this variable on every from_pretrained() call and whenever it
+    # lazily loads a kernel, so setting it here covers all models loaded from now on,
+    # including scorer models. See the description of use_hub_kernels for why it is off
+    # by default.
+    os.environ["USE_HUB_KERNELS"] = "YES" if settings.use_hub_kernels else "NO"
+
     if settings.quantization == QuantizationMethod.EXL3:
         model = Exl3Model(settings)
     else:

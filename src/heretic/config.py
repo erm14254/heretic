@@ -427,6 +427,21 @@ class Settings(BaseSettings):
         description='Maximum memory to allocate per device (e.g., { "0" = "20GB", "cpu" = "64GB" }).',
     )
 
+    cpu_modules: list[str] = Field(
+        default=[],
+        description=(
+            "Names of modules to keep in CPU RAM as ordinary tensors while the rest "
+            "of the model goes to the GPU. Meant for very large lookup tables that "
+            "don't fit next to the rest of the model in VRAM, e.g. Qwen4's n-gram "
+            'embedding ("model.language_model.layers.1.ple.ple_embedding.ngram_embedding", '
+            "41 GB). Inputs are moved to the CPU for these modules and their outputs "
+            "back. Accelerate's own CPU offloading can't be used for this: it copies "
+            "the weights to the GPU on every forward pass. Requires device_map to "
+            'be "auto" (everything else goes to the first GPU) or a single device, '
+            'and quantization = "none". Leave these modules out of target_components.'
+        ),
+    )
+
     use_hub_kernels: bool = Field(
         default=False,
         description=(
@@ -698,6 +713,26 @@ class Settings(BaseSettings):
             "ARA-LoRA. Raise it (e.g. to 1.0) to explore a wider phase space."
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_cpu_modules(self) -> "Settings":
+        if not self.cpu_modules:
+            return self
+        if any(not name.strip() for name in self.cpu_modules):
+            raise ValueError("cpu_modules entries must be non-empty module names.")
+        if self.quantization != QuantizationMethod.NONE:
+            raise ValueError('cpu_modules requires quantization = "none".')
+        if isinstance(self.device_map, dict) or self.device_map in (
+            "balanced",
+            "balanced_low_0",
+            "sequential",
+        ):
+            raise ValueError(
+                'cpu_modules requires device_map = "auto" or a single device '
+                '(e.g. "cuda:0"). With an explicit device map, place the modules '
+                "there instead."
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_steer_bad_behavior_weight_range(self) -> "Settings":

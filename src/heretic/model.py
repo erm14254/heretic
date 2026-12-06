@@ -18,6 +18,7 @@ from torch.nn import Module, ModuleList
 from torch.optim import LBFGS
 from torch.utils.hooks import RemovableHandle
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
     AutoProcessor,
@@ -70,8 +71,103 @@ def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
         "* Free up memory, e.g. by closing other applications.\n"
         "* Change the device map (device_map/max_memory settings) so that all "
         "weights fit into device memory.\n"
+        "* Keep very large lookup tables in CPU RAM (cpu_modules setting).\n"
         '* Enable 4-bit quantization (quantization = "bnb_4bit").'
     )
+
+
+def build_cpu_module_device_map(
+    model: Module,
+    cpu_modules: list[str],
+    main_device: int | str,
+) -> dict[str, int | str]:
+    """
+    Builds a device map that places the given modules on the CPU and everything
+    else on main_device. The model may be a meta-device instance. The map is split
+    only along the paths that lead to a CPU module, so it stays short. Direct
+    parameters and buffers of the modules on those paths get their own entries.
+    """
+
+    module_names = {name for name, _ in model.named_modules()}
+    missing = [name for name in cpu_modules if name not in module_names]
+    if missing:
+        raise ValueError(f"cpu_modules not found in the model: {', '.join(missing)}")
+
+    targets = set(cpu_modules)
+    device_map: dict[str, int | str] = {}
+
+    def join(prefix: str, name: str) -> str:
+        return f"{prefix}.{name}" if prefix else name
+
+    def visit(module: Module, prefix: str) -> None:
+        if prefix in targets:
+            device_map[prefix] = "cpu"
+            return
+
+        if prefix and not any(target.startswith(prefix + ".") for target in targets):
+            device_map[prefix] = main_device
+            return
+
+        for name, _ in module.named_parameters(recurse=False):
+            device_map[join(prefix, name)] = main_device
+        for name, _ in module.named_buffers(recurse=False):
+            device_map[join(prefix, name)] = main_device
+        for name, child in module.named_children():
+            visit(child, join(prefix, name))
+
+    visit(model, "")
+    return device_map
+
+
+def _move_tensors(value: Any, device: torch.device | str) -> Any:
+    if isinstance(value, Tensor):
+        return value.to(device)
+    if isinstance(value, tuple):
+        return tuple(_move_tensors(item, device) for item in value)
+    if isinstance(value, list):
+        return [_move_tensors(item, device) for item in value]
+    if isinstance(value, dict):
+        return {key: _move_tensors(item, device) for key, item in value.items()}
+    return value
+
+
+def _first_tensor_device(value: Any) -> torch.device | None:
+    if isinstance(value, Tensor):
+        return value.device
+    if isinstance(value, (tuple, list)):
+        items = value
+    elif isinstance(value, dict):
+        items = value.values()
+    else:
+        return None
+    for item in items:
+        device = _first_tensor_device(item)
+        if device is not None:
+            return device
+    return None
+
+
+def attach_cpu_io_hooks(module: Module) -> None:
+    """
+    Lets a module whose weights live in CPU RAM run inside a model on the GPU:
+    its inputs are moved to the CPU, and its outputs back to the device the inputs
+    came from.
+    """
+
+    origin: list[torch.device | None] = [None]
+
+    def pre_hook(
+        _module: Module, args: tuple, kwargs: dict
+    ) -> tuple[tuple, dict]:
+        origin[0] = _first_tensor_device((args, kwargs))
+        return _move_tensors(args, "cpu"), _move_tensors(kwargs, "cpu")
+
+    def post_hook(_module: Module, _args: tuple, _kwargs: dict, output: Any) -> Any:
+        device = origin[0]
+        return output if device is None else _move_tensors(output, device)
+
+    module.register_forward_pre_hook(pre_hook, with_kwargs=True)
+    module.register_forward_hook(post_hook, with_kwargs=True)
 
 
 def chat_template_supports_system_role(tokenizer: Any) -> bool:
@@ -193,6 +289,9 @@ class Model:
         self.settings = settings
         self.needs_reload = False
 
+        # Device maps built for cpu_modules, by model path.
+        self._device_maps: dict[str, str | dict[str, int | str]] = {}
+
         self.revision_kwargs = {}
         if settings.model_commit is not None:
             self.revision_kwargs["revision"] = settings.model_commit
@@ -252,7 +351,7 @@ class Model:
                     self.model = get_model_class(settings.model).from_pretrained(
                         settings.model,
                         dtype=dtype,
-                        device_map=settings.device_map,
+                        device_map=self._get_device_map(),
                         max_memory=self.max_memory,
                         trust_remote_code=True
                         if settings.model in self.trusted_models
@@ -260,6 +359,8 @@ class Model:
                         **self.revision_kwargs,
                         **extra_kwargs,
                     )
+
+                self._keep_cpu_modules_in_ram()
 
                 self.dtype = self.model.dtype
 
@@ -510,7 +611,7 @@ class Model:
             self.model = get_model_class(self.settings.model).from_pretrained(
                 self.settings.model,
                 dtype=self.dtype,
-                device_map=self.settings.device_map,
+                device_map=self._get_device_map(),
                 max_memory=self.max_memory,
                 trust_remote_code=True
                 if self.settings.model in self.trusted_models
@@ -519,12 +620,85 @@ class Model:
                 **extra_kwargs,
             )
 
+        self._keep_cpu_modules_in_ram()
+
         check_model_resident(self.model)
 
         if not self.settings.use_ara or self.settings.use_ara_lora:
             self._apply_lora()
 
         self.needs_reload = False
+
+    def _get_device_map(self) -> str | dict[str, int | str]:
+        if not self.settings.cpu_modules:
+            return self.settings.device_map
+
+        model_path = self.settings.model
+        if model_path not in self._device_maps:
+            device_map = self.settings.device_map
+            assert isinstance(device_map, str)  # Enforced by the settings validator.
+            main_device: int | str = 0 if device_map == "auto" else device_map
+            config = AutoConfig.from_pretrained(model_path, **self.revision_kwargs)
+            with torch.device("meta"):
+                meta_model = get_model_class(model_path).from_config(config)
+            self._device_maps[model_path] = build_cpu_module_device_map(
+                meta_model, self.settings.cpu_modules, main_device
+            )
+            del meta_model
+
+        return self._device_maps[model_path]
+
+    def _keep_cpu_modules_in_ram(self) -> None:
+        """
+        Accelerate offloads modules that the device map places on the CPU: their
+        weights become meta tensors, and hooks copy them to the GPU for every
+        forward pass. For a 41 GB lookup table that overflows VRAM and makes
+        generation crawl. Turn those weights into ordinary CPU tensors instead,
+        remove Accelerate's hooks (everything else is on one device, so none are
+        needed) and run the modules on the CPU.
+        """
+
+        if not self.settings.cpu_modules:
+            return
+
+        from accelerate.hooks import remove_hook_from_module
+
+        restored: list[tuple[Module, str, Tensor, bool]] = []
+
+        for module_name in self.settings.cpu_modules:
+            module = self.model.get_submodule(module_name)
+            hook = getattr(module, "_hf_hook", None)
+            weights_map = getattr(hook, "weights_map", None)
+
+            for name, tensor in [*module.named_parameters(), *module.named_buffers()]:
+                if not tensor.is_meta:
+                    continue
+                if weights_map is None:
+                    raise RuntimeError(
+                        f"The weights of {module_name}.{name} were not loaded."
+                    )
+                owner_name, _, leaf = name.rpartition(".")
+                owner = module.get_submodule(owner_name) if owner_name else module
+                restored.append(
+                    (
+                        owner,
+                        leaf,
+                        weights_map[name],
+                        isinstance(tensor, torch.nn.Parameter),
+                    )
+                )
+
+        remove_hook_from_module(self.model, recurse=True)
+
+        for owner, leaf, value, is_parameter in restored:
+            value = value.to("cpu")
+            if is_parameter:
+                setattr(owner, leaf, torch.nn.Parameter(value, requires_grad=False))
+            else:
+                setattr(owner, leaf, value)
+
+        for module_name in self.settings.cpu_modules:
+            attach_cpu_io_hooks(self.model.get_submodule(module_name))
 
     def get_layers(self) -> ModuleList:
         model = self.model

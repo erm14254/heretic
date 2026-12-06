@@ -48,6 +48,17 @@ device_map = "auto"
 # Maximum memory to allocate per device.
 # max_memory = { "0" = "20GB", "cpu" = "64GB" }
 
+# Names of modules to keep in CPU RAM as ordinary tensors while the rest of the
+# model goes to the GPU. Meant for very large lookup tables that don't fit next to
+# the rest of the model in VRAM. Inputs are moved to the CPU for these modules and
+# their outputs back. Accelerate's own CPU offloading can't be used for this: it
+# copies the weights to the GPU on every forward pass. Requires device_map to be
+# "auto" (everything else goes to the first GPU) or a single device, and
+# quantization = "none". Leave these modules out of target_components.
+# Example: Qwen4's 41 GB n-gram embedding.
+# cpu_modules = ["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"]
+cpu_modules = []
+
 # Whether to let Transformers replace model layers with kernels downloaded from
 # the Hugging Face Hub (sets the USE_HUB_KERNELS environment variable).
 # Transformers 5.26 and later do this by default, which makes every model load

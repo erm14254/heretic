@@ -39,6 +39,11 @@ from transformers.generation import (
 )
 
 from .config import QuantizationMethod, RowNormalization, Settings
+from .lora_merge import (
+    checkpoint_safetensors_files,
+    restore_checkpoint_dtypes,
+    undo_checkpoint_dtypes,
+)
 from .system import empty_cache
 from .utils import strftime_fixed_date
 from .utils import Prompt, batchify, format_exception, mean_distances_to_knn, print
@@ -334,6 +339,45 @@ class ARAParameters:
 # from the module index to an (input, output) tuple containing the I/O
 # tensors of shape (prompt, component).
 ModuleIO: TypeAlias = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
+
+
+def keep_checkpoint_dtypes(
+    target: Module,
+    model_path: str,
+    revision: str | None = None,
+) -> list[tuple[Tensor, Tensor]]:
+    """
+    Puts back, in target, the dtype of each tensor that the checkpoint at
+    model_path stores in a wider dtype than most of its tensors (see
+    restore_checkpoint_dtypes), so that saving target keeps it, and reports
+    what it did. Returns the (tensor, previous data) pairs that undo it.
+    """
+    checkpoint_files = checkpoint_safetensors_files(model_path, revision)
+    if not checkpoint_files:
+        print(
+            "[yellow]Found no safetensors files for the base model, so tensors "
+            "that it stores in a wider dtype than the others (e.g. float32 "
+            "in a bfloat16 model) are exported in the narrower dtype.[/]"
+        )
+        return []
+
+    previous, unmatched = restore_checkpoint_dtypes(target, checkpoint_files)
+
+    if previous:
+        dtypes = sorted({str(tensor.dtype).split(".")[-1] for tensor, _ in previous})
+        print(
+            f"* Kept [bold]{len(previous)}[/] tensors in the checkpoint's "
+            f"[bold]{', '.join(dtypes)}[/]"
+        )
+    if unmatched:
+        print(
+            f"[yellow]The loaded model has no tensor for [bold]{len(unmatched)}[/] "
+            "of the checkpoint's wider-dtype tensors (e.g. "
+            f"[bold]{unmatched[0]}[/]), so the export leaves them out or "
+            "keeps them in a narrower dtype.[/]"
+        )
+
+    return previous
 
 
 @contextmanager
@@ -656,7 +700,6 @@ class Model:
             # Merge and unload
             print("* Merging LoRA adapters into base model...")
             merged_model = peft_model.merge_and_unload()
-            return merged_model
         else:
             # Non-quantized model - can merge directly
             print("* Merging LoRA adapters into base model...")
@@ -664,7 +707,32 @@ class Model:
             # merge_and_unload() modifies self.model in-place, destroying LoRA adapters.
             # Mark for full reload if user switches trials later.
             self.needs_reload = True
-            return merged_model
+
+        # The merged model is only saved or uploaded, so it can keep the
+        # checkpoint's dtypes.
+        keep_checkpoint_dtypes(
+            merged_model,
+            self.settings.model,
+            self.revision_kwargs.get("revision"),
+        )
+        return merged_model
+
+    @contextmanager
+    def checkpoint_dtypes(self, target: Module):
+        """
+        Gives target's tensors the checkpoint's wider dtypes while the block
+        runs (to save or upload a model that stays in use), then undoes it.
+        """
+        previous: list[tuple[Tensor, Tensor]] = []
+        try:
+            previous = keep_checkpoint_dtypes(
+                target,
+                self.settings.model,
+                self.revision_kwargs.get("revision"),
+            )
+            yield
+        finally:
+            undo_checkpoint_dtypes(previous)
 
     def _zero_lora_weights(self):
         for name, module in self.model.named_modules():

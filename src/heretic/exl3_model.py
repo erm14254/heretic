@@ -67,6 +67,7 @@ from .model import (
     ModuleIO,
     chat_template_supports_system_role,
     fold_system_role,
+    keep_checkpoint_dtypes,
 )
 from .system import empty_cache
 from .utils import strftime_fixed_date
@@ -116,6 +117,16 @@ def main():
         device_map=args.device_map,
         trust_remote_code=trust_remote_code,
     )
+    # Transformers loads every tensor in --dtype. Give the tensors that the
+    # base stores in a wider dtype than the others (e.g. float32 in a bfloat16
+    # model) that dtype back, so the merged model keeps them.
+    restored, unmatched = restore_checkpoint_dtypes(
+        model, checkpoint_safetensors_files(args.base)
+    )
+    if restored:
+        print(f"Kept {len(restored)} tensors in the base model's wider dtype")
+    for name in unmatched:
+        print(f"WARNING: not kept in its wider dtype: {name}")
 
     state = load_file(str(adapter_dir / "adapter_model.safetensors"))
     report = merge_lora_state_dict(model, state, scale)
@@ -1734,6 +1745,9 @@ class Exl3Model:
             device_map="cpu",
             trust_remote_code=None,
         )
+        # Before merging, so that an adapter on such a tensor is added in its
+        # own dtype.
+        keep_checkpoint_dtypes(base_model, hf_base)
 
         # Load the processor for multimodal models so the merged-model save/
         # upload path in main.py can write the vision preprocessing files

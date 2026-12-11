@@ -22,12 +22,17 @@ adapters into the fused parameter, reassembles slices, and falls back to
 matching on the ``layers.<N>.…`` tail of the name when the prefix differs.
 
 IMPORTANT: This file must stay self-contained (standard library, torch and
-lazily imported transformers only). ``Exl3Model.save_adapter`` embeds its
-source verbatim into the standalone ``merge.py`` shipped with adapters.
+lazily imported transformers, safetensors and huggingface_hub only).
+``Exl3Model.save_adapter`` embeds its source verbatim into the standalone
+``merge.py`` shipped with adapters.
 """
 
+import collections
+import json
+import math
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -245,3 +250,180 @@ def merge_lora_state_dict(
         )
 
     return report
+
+
+# The safetensors names of the dtypes that restore_checkpoint_dtypes handles.
+_SAFETENSORS_FLOAT_DTYPES = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+}
+
+
+def checkpoint_safetensors_files(
+    model_path: str,
+    revision: str | None = None,
+) -> list[Path]:
+    """
+    Returns the safetensors files of the model at model_path: a local folder,
+    or a Hugging Face repository in the local cache (from_pretrained has
+    already downloaded it, so this never goes online). Returns an empty list
+    if there are none.
+    """
+    folder = Path(model_path).expanduser()
+
+    def locate(filename: str) -> Path | None:
+        if folder.is_dir():
+            path = folder / filename
+            return path if path.is_file() else None
+        from huggingface_hub import try_to_load_from_cache
+
+        try:
+            cached = try_to_load_from_cache(model_path, filename, revision=revision)
+        except Exception:  # Not a repository name either.
+            return None
+        return Path(cached) if isinstance(cached, str) else None
+
+    index = locate("model.safetensors.index.json")
+    if index is None:
+        single = locate("model.safetensors")
+        return [] if single is None else [single]
+
+    weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+    files = [locate(name) for name in sorted(set(weight_map.values()))]
+    return [file for file in files if file is not None]
+
+
+def _loaded_tensor_name(
+    model: torch.nn.Module,
+    name: str,
+    tensors: dict[str, Tensor],
+) -> str | None:
+    """
+    Returns the name that Transformers gave the checkpoint tensor called name
+    when it loaded model, if it renamed it (text-only Qwen3.5 models, for
+    example, drop the language_model prefix), or None.
+    """
+    conversions = getattr(model, "_weight_conversions", None)
+    if not conversions:
+        return None
+
+    try:
+        # Private Transformers API. If it changes, renamed tensors are only
+        # reported as unmatched.
+        from transformers.core_model_loading import (
+            WeightConverter,
+            WeightRenaming,
+            rename_source_key,
+        )
+
+        loaded_name, converter_pattern = rename_source_key(
+            name,
+            [c for c in conversions if isinstance(c, WeightRenaming)],
+            [c for c in conversions if isinstance(c, WeightConverter)],
+            getattr(model, "base_model_prefix", None),
+            tensors,
+        )
+    except Exception:
+        return None
+
+    # A tensor that a converter combines with others (such as one expert of a
+    # fused MoE weight) has no counterpart of its own.
+    if converter_pattern is not None or loaded_name == name:
+        return None
+    return loaded_name
+
+
+def restore_checkpoint_dtypes(
+    model: torch.nn.Module,
+    checkpoint_files: list[Path],
+) -> tuple[list[tuple[Tensor, Tensor]], list[str]]:
+    """
+    Puts back, in model, the dtype of each tensor that the checkpoint stores
+    in a wider dtype than most of its tensors.
+
+    Transformers loads every floating-point tensor in one dtype (with
+    dtype="auto", the one config.json names), so such tensors, like the
+    float32 linear_attn.A_log and linear_attn.norm.weight of the otherwise
+    bfloat16 Qwen3.5, would be saved rounded. A tensor that still equals its
+    rounded checkpoint value gets the checkpoint value back exactly; one that
+    was changed is cast to the checkpoint's dtype. A checkpoint that is wide
+    throughout (all float32, loaded in bfloat16 to fit) is left alone: the
+    export keeps the dtype it was loaded in, as before.
+
+    Returns the (tensor, previous data) pairs of the tensors that changed, so
+    the change can be undone, and the names of the wider checkpoint tensors
+    that the model has no tensor for (it dropped them, or Transformers renamed
+    them in a way this can't follow). Undoes its changes if it fails.
+    """
+    from safetensors import safe_open
+
+    # Find the wider tensors from the file headers alone.
+    entries: list[tuple[Path, str, torch.dtype]] = []
+    elements: collections.Counter[torch.dtype] = collections.Counter()
+    for checkpoint_file in checkpoint_files:
+        with safe_open(checkpoint_file, framework="pt") as checkpoint:
+            for name in checkpoint.keys():
+                tensor_slice = checkpoint.get_slice(name)
+                dtype = _SAFETENSORS_FLOAT_DTYPES.get(tensor_slice.get_dtype())
+                if dtype is not None:
+                    entries.append((checkpoint_file, name, dtype))
+                    elements[dtype] += math.prod(tensor_slice.get_shape())
+
+    if not elements:
+        return [], []
+    main_dtype = elements.most_common(1)[0][0]
+    wider: dict[Path, list[tuple[str, torch.dtype]]] = {}
+    for checkpoint_file, name, dtype in entries:
+        if dtype.itemsize > main_dtype.itemsize:
+            wider.setdefault(checkpoint_file, []).append((name, dtype))
+
+    tensors = model.state_dict(keep_vars=True)
+    previous: list[tuple[Tensor, Tensor]] = []
+    unmatched: list[str] = []
+
+    try:
+        for checkpoint_file, names in wider.items():
+            with safe_open(checkpoint_file, framework="pt") as checkpoint:
+                for name, dtype in names:
+                    tensor = tensors.get(name)
+                    if tensor is None:
+                        loaded_name = _loaded_tensor_name(model, name, tensors)
+                        if loaded_name is not None:
+                            tensor = tensors.get(loaded_name)
+                    if tensor is None:
+                        unmatched.append(name)
+                        continue
+
+                    # Tensors that accelerate offloads are on the meta device
+                    # and can't be changed here.
+                    if (
+                        not tensor.is_floating_point()
+                        or tensor.device.type == "meta"
+                        or dtype.itemsize <= tensor.dtype.itemsize
+                    ):
+                        continue
+
+                    original = checkpoint.get_tensor(name)
+                    if original.shape != tensor.shape:
+                        continue
+
+                    data = tensor.data
+                    if torch.equal(data.cpu(), original.to(data.dtype)):
+                        restored = original
+                    else:
+                        restored = data.to(dtype)
+                    tensor.data = restored.to(data.device)
+                    previous.append((tensor, data))
+    except BaseException:
+        undo_checkpoint_dtypes(previous)
+        raise
+
+    return previous, unmatched
+
+
+def undo_checkpoint_dtypes(previous: list[tuple[Tensor, Tensor]]) -> None:
+    """Undoes what restore_checkpoint_dtypes changed."""
+    for tensor, data in reversed(previous):
+        tensor.data = data

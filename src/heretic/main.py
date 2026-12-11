@@ -1251,10 +1251,11 @@ def run():
                             if settings.use_ara and not settings.use_ara_lora:
                                 # ARA modifies weights in-place; save directly.
                                 print("Saving model...")
-                                model.model.save_pretrained(
-                                    save_directory,
-                                    max_shard_size=settings.max_shard_size,
-                                )
+                                with model.checkpoint_dtypes(model.model):
+                                    model.model.save_pretrained(
+                                        save_directory,
+                                        max_shard_size=settings.max_shard_size,
+                                    )
                                 model.tokenizer.save_pretrained(save_directory)
                                 if model.processor is not None:
                                     # Multimodal models need their image/video
@@ -1484,12 +1485,13 @@ def run():
                             if settings.use_ara and not settings.use_ara_lora:
                                 # ARA modifies weights in-place; upload directly.
                                 print("Uploading model...")
-                                model.model.push_to_hub(
-                                    repo_id,
-                                    private=private,
-                                    max_shard_size=settings.max_shard_size,
-                                    token=token,
-                                )
+                                with model.checkpoint_dtypes(model.model):
+                                    model.model.push_to_hub(
+                                        repo_id,
+                                        private=private,
+                                        max_shard_size=settings.max_shard_size,
+                                        token=token,
+                                    )
                                 model.tokenizer.push_to_hub(
                                     repo_id,
                                     private=private,

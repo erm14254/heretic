@@ -134,9 +134,7 @@ def obtain_export_strategy(
                     settings.model,
                     device_map="meta",
                     torch_dtype=torch.bfloat16,
-                    trust_remote_code=True
-                    if settings.model in model.trusted_models
-                    else None,
+                    trust_remote_code=model.trust_remote_code_for(settings.model),
                     **model.revision_kwargs,
                 )
                 footprint_bytes = meta_model.get_memory_footprint()

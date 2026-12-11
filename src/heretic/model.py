@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import functools
+import inspect
 import math
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -33,6 +35,7 @@ from transformers import (
 )
 from transformers.generation import (
     GenerateDecoderOnlyOutput,  # ty:ignore[possibly-missing-import]
+    GenerationMixin,
 )
 
 from .config import QuantizationMethod, RowNormalization, Settings
@@ -50,6 +53,51 @@ def get_model_class(
         return AutoModelForImageTextToText
     else:
         return AutoModelForCausalLM
+
+
+def adapt_legacy_cache_argument(model: PreTrainedModel) -> None:
+    """
+    Transformers 5.27 renamed the argument that generate() uses to pass the KV
+    cache to prepare_inputs_for_generation() from past_key_values to cache.
+    Custom modeling code (trust_remote_code) written for earlier versions may
+    override that method with a past_key_values parameter. It then receives the
+    cache in **kwargs and never uses it: every generation step recomputes the
+    whole sequence, and the positions it builds are wrong, which scrambles the
+    attention mask of padded (batched) prompts and turns the output to
+    gibberish (seen with Ripple-65B-Preview). Pass the cache under the old name
+    to such methods.
+    """
+    model_class = type(model)
+    if getattr(model_class, "_heretic_adapted_cache_argument", False):
+        return
+
+    library_parameters = inspect.signature(
+        GenerationMixin.prepare_inputs_for_generation
+    ).parameters
+    model_parameters = inspect.signature(
+        model_class.prepare_inputs_for_generation
+    ).parameters
+    if (
+        "cache" not in library_parameters
+        or "cache" in model_parameters
+        or "past_key_values" not in model_parameters
+    ):
+        return
+
+    original = model_class.prepare_inputs_for_generation
+
+    @functools.wraps(original)
+    def prepare_inputs_for_generation(self, *args, **kwargs):
+        if "cache" in kwargs and kwargs.get("past_key_values") is None:
+            kwargs["past_key_values"] = kwargs.pop("cache")
+        return original(self, *args, **kwargs)
+
+    model_class.prepare_inputs_for_generation = prepare_inputs_for_generation
+    model_class._heretic_adapted_cache_argument = True
+    print(
+        "* Passing the KV cache to the model's custom generation code under its "
+        "old name (past_key_values)"
+    )
 
 
 def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
@@ -299,8 +347,11 @@ class Model:
         print()
         print(f"Loading model [bold]{settings.model}[/]...")
 
+        self.trusted_models = set()
+
         self.tokenizer = AutoTokenizer.from_pretrained(
             settings.model,
+            trust_remote_code=self.trust_remote_code_for(settings.model),
             **self.revision_kwargs,
         )
 
@@ -309,6 +360,7 @@ class Model:
         if get_model_class(settings.model) == AutoModelForImageTextToText:
             self.processor = AutoProcessor.from_pretrained(
                 settings.model,
+                trust_remote_code=self.trust_remote_code_for(settings.model),
                 **self.revision_kwargs,
             )
 
@@ -333,8 +385,6 @@ class Model:
             else None
         )
 
-        self.trusted_models = set()
-
         for dtype in settings.dtypes:
             print(f"* Trying dtype [bold]{dtype}[/]...")
 
@@ -353,13 +403,12 @@ class Model:
                         dtype=dtype,
                         device_map=self._get_device_map(),
                         max_memory=self.max_memory,
-                        trust_remote_code=True
-                        if settings.model in self.trusted_models
-                        else None,
+                        trust_remote_code=self.trust_remote_code_for(settings.model),
                         **self.revision_kwargs,
                         **extra_kwargs,
                     )
 
+                adapt_legacy_cache_argument(self.model)
                 self._keep_cpu_modules_in_ram()
 
                 self.dtype = self.model.dtype
@@ -487,6 +536,16 @@ class Model:
             f"* LoRA adapters initialized (target types: {', '.join(display_targets)})"
         )
 
+    def trust_remote_code_for(self, model_path: str) -> bool | None:
+        """
+        Value to pass as trust_remote_code when loading model_path. None lets
+        Transformers ask the user, which it does only once per model: a load
+        that succeeds adds the model to trusted_models.
+        """
+        if model_path in self.trusted_models or self.settings.trust_remote_code:
+            return True
+        return None
+
     def _get_quantization_config(self, dtype: str) -> BitsAndBytesConfig | None:
         """
         Creates quantization config based on settings.
@@ -534,9 +593,7 @@ class Model:
                     self.settings.model,
                     torch_dtype=self.model.dtype,
                     device_map="cpu",
-                    trust_remote_code=True
-                    if self.settings.model in self.trusted_models
-                    else None,
+                    trust_remote_code=self.trust_remote_code_for(self.settings.model),
                     **self.revision_kwargs,
                 )
 
@@ -613,13 +670,12 @@ class Model:
                 dtype=self.dtype,
                 device_map=self._get_device_map(),
                 max_memory=self.max_memory,
-                trust_remote_code=True
-                if self.settings.model in self.trusted_models
-                else None,
+                trust_remote_code=self.trust_remote_code_for(self.settings.model),
                 **self.revision_kwargs,
                 **extra_kwargs,
             )
 
+        adapt_legacy_cache_argument(self.model)
         self._keep_cpu_modules_in_ram()
 
         check_model_resident(self.model)
@@ -638,9 +694,14 @@ class Model:
             device_map = self.settings.device_map
             assert isinstance(device_map, str)  # Enforced by the settings validator.
             main_device: int | str = 0 if device_map == "auto" else device_map
-            config = AutoConfig.from_pretrained(model_path, **self.revision_kwargs)
+            trust_remote_code = self.trust_remote_code_for(model_path)
+            config = AutoConfig.from_pretrained(
+                model_path, trust_remote_code=trust_remote_code, **self.revision_kwargs
+            )
             with torch.device("meta"):
-                meta_model = get_model_class(model_path).from_config(config)
+                meta_model = get_model_class(model_path).from_config(
+                    config, trust_remote_code=trust_remote_code
+                )
             self._device_maps[model_path] = build_cpu_module_device_map(
                 meta_model, self.settings.cpu_modules, main_device
             )

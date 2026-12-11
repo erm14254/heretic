@@ -69,6 +69,13 @@ cpu_modules = []
 # Transformers versions.
 use_hub_kernels = false
 
+# Whether to run the custom modeling code that ships with a model whose
+# architecture isn't built into Transformers (the auto_map entries in its
+# config.json). Read that code before enabling this. When disabled, Transformers
+# asks for confirmation on the console, which only works on Linux and macOS:
+# on Windows the model fails to load instead.
+trust_remote_code = false
+
 # Whether to move intermediate analysis tensors (such as residuals and logprobs)
 # to CPU memory as soon as possible to reduce peak VRAM usage.
 # This lowers peak VRAM usage during residual analysis and evaluation,

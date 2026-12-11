@@ -456,6 +456,17 @@ class Settings(BaseSettings):
         ),
     )
 
+    trust_remote_code: bool = Field(
+        default=False,
+        description=(
+            "Whether to run the custom modeling code that ships with a model whose "
+            "architecture isn't built into Transformers (the auto_map entries in its "
+            "config.json). Read that code before enabling this. When disabled, "
+            "Transformers asks for confirmation on the console, which only works on "
+            "Linux and macOS: on Windows the model fails to load instead."
+        ),
+    )
+
     offload_outputs_to_cpu: bool = Field(
         default=True,
         description=(

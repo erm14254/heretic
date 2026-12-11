@@ -120,7 +120,8 @@ On an RTX 3090, with the default configuration, decensoring
 [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)
 takes about 20-30 minutes. Note that Heretic supports model quantization with
 bitsandbytes, which can drastically reduce the amount of VRAM required to process
-models. Set the `quantization` option to `bnb_4bit` to enable quantization.
+models. Set the `quantization` option to `bnb_4bit` (or `bnb_8bit`, which needs
+about twice the VRAM but stays closer to the original model) to enable quantization.
 
 After Heretic has finished decensoring a model, you are given the option to
 save the model, upload it to Hugging Face, chat with it to test how well it works,

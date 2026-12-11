@@ -100,6 +100,46 @@ def adapt_legacy_cache_argument(model: PreTrainedModel) -> None:
     )
 
 
+def dequantized_weight(module: Module) -> Tensor:
+    """
+    Returns the weight of a linear layer as an FP32 tensor, unpacking
+    bitsandbytes 4-bit and 8-bit weights.
+    """
+    weight = cast(Tensor, module.weight)
+
+    # 4-bit quantization.
+    quant_state = getattr(weight, "quant_state", None)
+    if quant_state is not None:
+        # This cast is always valid. Type inference fails here because the
+        # bnb.functional module is not found by ty for some reason.
+        return cast(
+            Tensor,
+            bnb.functional.dequantize_4bit(  # ty:ignore[possibly-missing-attribute]
+                weight.data,
+                quant_state,
+            ),
+        ).to(torch.float32)
+
+    # 8-bit quantization (LLM.int8): int8 values with one absmax scale per
+    # output row. bitsandbytes keeps the scales on the weight until the first
+    # forward pass and on the layer's state after it.
+    if weight.dtype == torch.int8:
+        scales = getattr(weight, "SCB", None)
+        if scales is None:
+            scales = getattr(getattr(module, "state", None), "SCB", None)
+        if scales is None:
+            raise ValueError("8-bit weight without row scales (SCB)")
+        return cast(
+            Tensor,
+            bnb.functional.int8_vectorwise_dequant(  # ty:ignore[possibly-missing-attribute]
+                weight.data,
+                scales,
+            ),
+        ).to(torch.float32)
+
+    return weight.to(torch.float32)
+
+
 def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
     """
     Ensure that all of the model's weights are resident in memory.
@@ -444,6 +484,8 @@ class Model:
 
             if settings.quantization == QuantizationMethod.BNB_4BIT:
                 print("* Quantized to 4-bit precision")
+            elif settings.quantization == QuantizationMethod.BNB_8BIT:
+                print("* Quantized to 8-bit precision")
 
             break
 
@@ -569,6 +611,8 @@ class Model:
                 bnb_4bit_quant_type="nf4",
                 bnb_4bit_use_double_quant=True,
             )
+        if self.settings.quantization == QuantizationMethod.BNB_8BIT:
+            return BitsAndBytesConfig(load_in_8bit=True)
         return None
 
     def get_merged_model(self) -> PreTrainedModel:
@@ -576,7 +620,10 @@ class Model:
         assert isinstance(self.model, PeftModel)
 
         # Check if we need special handling for quantized models
-        if self.settings.quantization == QuantizationMethod.BNB_4BIT:
+        if self.settings.quantization in (
+            QuantizationMethod.BNB_4BIT,
+            QuantizationMethod.BNB_8BIT,
+        ):
             # Quantized models need special handling - we must reload the base model
             # in full precision to merge the LoRA adapters
 
@@ -937,22 +984,7 @@ class Model:
                     # FIXME: This cast is valid only under the assumption that the original
                     #        module wrapped by the LoRA adapter has a weight attribute.
                     #        See the comment above for why this is currently not guaranteed.
-                    base_weight = cast(Tensor, module.base_layer.weight)
-                    quant_state = getattr(base_weight, "quant_state", None)
-
-                    if quant_state is None:
-                        W = base_weight.to(torch.float32)
-                    else:
-                        # 4-bit quantization.
-                        # This cast is always valid. Type inference fails here because the
-                        # bnb.functional module is not found by ty for some reason.
-                        W = cast(
-                            Tensor,
-                            bnb.functional.dequantize_4bit(  # ty:ignore[possibly-missing-attribute]
-                                base_weight.data,
-                                quant_state,
-                            ).to(torch.float32),
-                        )
+                    W = dequantized_weight(module.base_layer)
 
                     # Flatten weight matrix to (out_features, in_features).
                     W = W.view(W.shape[0], -1)
@@ -1131,19 +1163,7 @@ class Model:
                 for module_index, module in enumerate(modules):
                     module = cast(Linear, module)
 
-                    base_weight = cast(Tensor, module.base_layer.weight)
-                    quant_state = getattr(base_weight, "quant_state", None)
-
-                    if quant_state is None:
-                        W_base = base_weight.to(torch.float32)
-                    else:
-                        W_base = cast(
-                            Tensor,
-                            bnb.functional.dequantize_4bit(  # ty:ignore[possibly-missing-attribute]
-                                base_weight.data,
-                                quant_state,
-                            ).to(torch.float32),
-                        )
+                    W_base = dequantized_weight(module.base_layer)
 
                     W_row_norms = LA.vector_norm(W_base, dim=1, keepdim=True).detach()
 

@@ -19,6 +19,8 @@ dtypes = [
 # Quantization method to use when loading the model. Options:
 # "none" (no quantization),
 # "bnb_4bit" (4-bit quantization using bitsandbytes),
+# "bnb_8bit" (8-bit quantization using bitsandbytes; about twice the VRAM of
+#   bnb_4bit, closer to the original model),
 # "exl3" (ExLlamaV3 for EXL3-quantized models; requires heretic-llm[exl3]).
 quantization = "none"
 

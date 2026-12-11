@@ -110,7 +110,8 @@ def obtain_export_strategy(
     """
 
     if (
-        settings.quantization == QuantizationMethod.BNB_4BIT
+        settings.quantization
+        in (QuantizationMethod.BNB_4BIT, QuantizationMethod.BNB_8BIT)
         and settings.export_strategy is None
     ):
         print()

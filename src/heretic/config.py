@@ -32,6 +32,7 @@ from pydantic_settings import (
 class QuantizationMethod(str, Enum):
     NONE = "none"
     BNB_4BIT = "bnb_4bit"
+    BNB_8BIT = "bnb_8bit"
     EXL3 = "exl3"
 
 
@@ -413,6 +414,7 @@ class Settings(BaseSettings):
             "Quantization method to use when loading the model. Options: "
             '"none" (no quantization), '
             '"bnb_4bit" (4-bit quantization using bitsandbytes), '
+            '"bnb_8bit" (8-bit quantization using bitsandbytes; about twice the VRAM of bnb_4bit, closer to the original model), '
             '"exl3" (ExLlamaV3 for EXL3-quantized models; requires "pip install heretic-llm[exl3]" and a path to an EXL3 model directory).'
         ),
     )
@@ -796,7 +798,7 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _exl3_ara_requires_lora(self) -> "Settings":
+    def _quantized_ara_requires_lora(self) -> "Settings":
         # Plain ARA edits each weight matrix in place. EXL3 weights are stored
         # as quantized trellis blobs that can't be modified in place, so the
         # EXL3 backend only implements the LoRA variant (ara_lora_abliterate).
@@ -811,6 +813,19 @@ class Settings(BaseSettings):
             raise ValueError(
                 "The EXL3 backend cannot run plain ARA (it can't edit quantized "
                 "weights in place). Add --use-ara-lora to use the LoRA variant."
+            )
+        # Plain ARA optimizes module.weight directly, but bitsandbytes stores
+        # quantized weights as uint8 (4-bit) or int8 (8-bit) tensors, which
+        # can't be optimized.
+        if (
+            self.quantization
+            in (QuantizationMethod.BNB_4BIT, QuantizationMethod.BNB_8BIT)
+            and self.use_ara
+            and not self.use_ara_lora
+        ):
+            raise ValueError(
+                f"Plain ARA can't edit {self.quantization.value} weights in place. "
+                "Add --use-ara-lora to use the LoRA variant."
             )
         return self
 
